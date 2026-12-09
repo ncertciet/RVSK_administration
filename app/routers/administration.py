@@ -5,7 +5,10 @@ from typing import List, Dict, Any
 
 from app.auth.dependencies import verify_jwt
 from app.services.validation_service import ValidationService
-from app.services.ingestion_service import IngestionService
+from app.services.ingestion_service import (
+    IngestionService,
+    CABOwnershipError
+)
 from app.config.settings import get_settings
 from app.utils.logger import logger
 
@@ -55,28 +58,7 @@ def ingest_school_data(
         - No comparison between authenticated organization ID
           and payload geographical state_id.
         - cab_type is derived from authenticated organization ID.
-
-    Flow:
-
-        State ERP / CAB
-            |
-        Generic Auth API
-            |
-        Verify JWT
-            |
-        Identify Organization
-            |
-        Validate Payload
-            |
-        State / CAB Validation
-            |
-        Inject cab_type
-            |
-        TableMapper
-            |
-        Bulk UPSERT
-            |
-        PostgreSQL
+        - Existing UDISE ownership is enforced during ingestion.
     """
 
     # ==========================================================
@@ -114,7 +96,6 @@ def ingest_school_data(
     # ==========================================================
 
     try:
-
         valid_records, failed_records = (
             ValidationService.validate_payload(records)
         )
@@ -138,7 +119,6 @@ def ingest_school_data(
     # ==========================================================
 
     try:
-
         authenticated_id = int(user["state_id"])
 
     except (KeyError, TypeError, ValueError):
@@ -157,14 +137,14 @@ def ingest_school_data(
 
     cab_type = CAB_MAPPING.get(authenticated_id)
 
+    is_cab = cab_type is not None
+
     # ==========================================================
     # STATE / UT VALIDATION
     # Existing state validation remains unchanged.
     # ==========================================================
 
-    if cab_type is None:
-
-        cab_type = "STATE_UT"
+    if not is_cab:
 
         payload_states = set()
 
@@ -177,15 +157,10 @@ def ingest_school_data(
 
             if isinstance(school_profile, dict):
 
-                state_id = school_profile.get(
-                    "state_id"
-                )
+                state_id = school_profile.get("state_id")
 
                 if state_id is not None:
-
-                    payload_states.add(
-                        str(state_id)
-                    )
+                    payload_states.add(str(state_id))
 
         # ======================================================
         # MULTIPLE STATE VALIDATION
@@ -205,17 +180,13 @@ def ingest_school_data(
                 }
             )
 
-        payload_state = next(
-            iter(payload_states)
-        )
+        payload_state = next(iter(payload_states))
 
         # ======================================================
         # TOKEN STATE VALIDATION
         # ======================================================
 
-        authenticated_state = str(
-            authenticated_id
-        )
+        authenticated_state = str(authenticated_id)
 
         if authenticated_state != payload_state:
 
@@ -227,9 +198,7 @@ def ingest_school_data(
                         "Authenticated state does not "
                         "match payload state."
                     ),
-                    "authenticated_state": (
-                        user["state_id"]
-                    ),
+                    "authenticated_state": user["state_id"],
                     "payload_state": payload_state
                 }
             )
@@ -247,15 +216,8 @@ def ingest_school_data(
         )
 
         # CABs can submit schools belonging to multiple states.
-        # Therefore, the authenticated organization ID is NOT
-        # compared with the geographical payload state_id.
-        #
-        # ValidationService continues validating individual
-        # school records.
-        #
-        # Example:
-        # KVS (50) can submit schools from state_id 7, 27, 29.
-        # NVS (51) can submit schools from multiple states.
+        # Authenticated organization ID is not compared with
+        # geographical payload state_id.
 
     # ==========================================================
     # INJECT AUTHENTICATED CAB TYPE
@@ -263,9 +225,7 @@ def ingest_school_data(
 
     for record in valid_records:
 
-        school_profile = record.get(
-            "school_profile"
-        )
+        school_profile = record.get("school_profile")
 
         if not isinstance(school_profile, dict):
 
@@ -279,14 +239,13 @@ def ingest_school_data(
                 }
             )
 
-        # Always derive cab_type from authenticated user.
-        # Never trust a client-provided cab_type.
-
+        # Never trust client-provided cab_type.
+        # CAB submissions receive the authenticated CAB type.
+        # State/UT submissions receive NULL.
         school_profile["cab_type"] = cab_type
 
     # ==========================================================
     # NO VALID RECORDS
-    # Return HTTP 422 instead of HTTP 200
     # ==========================================================
 
     if not valid_records:
@@ -299,37 +258,28 @@ def ingest_school_data(
                     "All records failed validation. "
                     "No data was inserted."
                 ),
-
                 "records_received": len(records),
-
                 "records_valid": 0,
-
-                "records_failed": len(
-                    failed_records
-                ),
-
+                "records_failed": len(failed_records),
                 "records_ingested": 0,
-
                 "authenticated_user": {
                     "username": user["username"],
                     "state_id": user["state_id"]
                 },
-
                 "tables_updated": {},
-
                 "failed_records": failed_records
             }
         )
 
     # ==========================================================
     # DATABASE INGESTION
-    # ONLY VALID RECORDS ARE SENT
     # ==========================================================
 
     try:
 
         summary = ingestion_service.ingest(
-            valid_records
+            valid_records,
+            enforce_cab_ownership=is_cab
         )
 
         # ======================================================
@@ -359,38 +309,25 @@ def ingest_school_data(
         # ======================================================
 
         response_body = {
-
             "status": status,
-
             "message": message,
 
             "authenticated_user": {
-
                 "username": user["username"],
-
                 "state_id": user["state_id"]
-
             },
 
             "records_received": len(records),
-
             "records_valid": len(valid_records),
-
-            "records_failed": len(
-                failed_records
-            ),
-
+            "records_failed": len(failed_records),
             "records_ingested": len(valid_records),
 
             "tables_updated": summary,
-
             "failed_records": failed_records
-
         }
 
         # ======================================================
         # PARTIAL SUCCESS
-        # Some records ingested, some failed validation
         # ======================================================
 
         if failed_records:
@@ -402,13 +339,50 @@ def ingest_school_data(
 
         # ======================================================
         # COMPLETE SUCCESS
-        # All records validated and ingestion completed
         # ======================================================
 
         return JSONResponse(
             status_code=200,
             content=response_body
         )
+
+    # ==========================================================
+    # CAB OWNERSHIP CONFLICT
+    # HTTP 409 - CONFLICT
+    # ==========================================================
+
+    except CABOwnershipError as ex:
+
+        logger.warning(
+            "CAB ownership conflict: udise_code=%s owner=%s "
+            "authenticated_organization_id=%s cab_type=%s",
+            ex.udise_code,
+            ex.owner,
+            authenticated_id,
+            cab_type
+        )
+
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "status": "ownership_conflict",
+                "message": str(ex),
+                "udise_code": ex.udise_code,
+                "owner": ex.owner,
+                "authenticated_user": {
+                    "username": user["username"],
+                    "state_id": user["state_id"]
+                },
+                "records_received": len(records),
+                "records_valid": len(valid_records),
+                "records_failed": len(failed_records),
+                "records_ingested": 0
+            }
+        )
+
+    # ==========================================================
+    # GENERIC INGESTION FAILURE
+    # ==========================================================
 
     except Exception:
 
@@ -442,11 +416,6 @@ def ingest_school_data(
 def health():
 
     return {
-
         "status": "healthy",
-
-        "service": (
-            "Administration Ingestion API"
-        )
-
+        "service": "Administration Ingestion API"
     }
