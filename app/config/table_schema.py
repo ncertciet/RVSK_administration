@@ -15,6 +15,7 @@ TABLES = {
             "udise_code",
             "state_id",
             "state_name",
+            "cab_type",
             "district_id",
             "district_name",
             "block_id",

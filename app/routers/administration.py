@@ -1,6 +1,8 @@
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from typing import List, Dict, Any
+
 from app.auth.dependencies import verify_jwt
 from app.services.validation_service import ValidationService
 from app.services.ingestion_service import IngestionService
@@ -20,6 +22,18 @@ router = APIRouter(
 ingestion_service = IngestionService()
 
 
+# ==========================================================
+# CAB ORGANIZATION MAPPING
+# ==========================================================
+
+CAB_MAPPING = {
+    50: "KVS",
+    51: "NVS",
+    52: "CBSE",
+    53: "OTHER_AUTONOMOUS"
+}
+
+
 @router.post("/ingest")
 def ingest_school_data(
     records: List[Dict[str, Any]],
@@ -28,34 +42,41 @@ def ingest_school_data(
     """
     Administration School Master Generic Ingestion API
 
-    Flow
+    Supports:
+        1. State / UT submissions
+        2. Autonomous Body / CAB submissions
 
-        State ERP
-            ↓
+    State / UT:
+        - Exactly one state_id per request.
+        - Authenticated state_id must match payload state_id.
+
+    CAB:
+        - Multiple geographical state_ids allowed.
+        - No comparison between authenticated organization ID
+          and payload geographical state_id.
+        - cab_type is derived from authenticated organization ID.
+
+    Flow:
+
+        State ERP / CAB
+            |
         Generic Auth API
-            ↓
+            |
         Verify JWT
-            ↓
-        Verify User (/auth/me)
-            ↓
-        Validate all records
-            ↓
-        ┌─────────────────────────────┐
-        │                             │
-        ▼                             ▼
-    Valid Records               Invalid Records
-        │                             │
-        ▼                             ▼
-      Mapper                  UDISE + Errors
-        │
-        ▼
-    Bulk UPSERT
-        │
-        ▼
-    PostgreSQL
-        │
-        ▼
-    Processing Response
+            |
+        Identify Organization
+            |
+        Validate Payload
+            |
+        State / CAB Validation
+            |
+        Inject cab_type
+            |
+        TableMapper
+            |
+        Bulk UPSERT
+            |
+        PostgreSQL
     """
 
     # ==========================================================
@@ -93,19 +114,13 @@ def ingest_school_data(
     # ==========================================================
 
     try:
-        # ValidationService.validate_payload()
-        # returns:
-        #
-        # (
-        #     valid_records,
-        #     failed_records
-        # )
 
         valid_records, failed_records = (
             ValidationService.validate_payload(records)
         )
 
     except Exception:
+
         logger.exception("Validation service failed")
 
         raise HTTPException(
@@ -119,77 +134,155 @@ def ingest_school_data(
         )
 
     # ==========================================================
-    # STATE VALIDATION
-    #
-    # Validate state_id from school_profile
+    # ORGANIZATION IDENTIFICATION
     # ==========================================================
 
-    payload_states = set()
+    try:
 
-    for record in records:
+        authenticated_id = int(user["state_id"])
 
-        school_profile = record.get(
-            "school_profile",
-            {}
-        )
-
-        if isinstance(school_profile, dict):
-
-            state_id = school_profile.get(
-                "state_id"
-            )
-
-            if state_id is not None:
-                payload_states.add(
-                    str(state_id)
-                )
-
-    # ==========================================================
-    # MULTIPLE STATE VALIDATION
-    # ==========================================================
-
-    if len(payload_states) != 1:
-
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "status": "failed",
-                "message": (
-                    "Payload must contain "
-                    "exactly one state_id."
-                ),
-                "payload_states": sorted(payload_states)
-            }
-        )
-
-    payload_state = next(
-        iter(payload_states)
-    )
-
-    # ==========================================================
-    # TOKEN STATE VALIDATION
-    # ==========================================================
-
-    authenticated_state = str(
-        user["state_id"]
-    )
-
-    if authenticated_state != payload_state:
+    except (KeyError, TypeError, ValueError):
 
         raise HTTPException(
             status_code=403,
             detail={
                 "status": "failed",
-                "message": (
-                    "Authenticated state does not "
-                    "match payload state."
-                ),
-                "authenticated_state": (
-                    user["state_id"]
-                ),
-                "payload_state": payload_state
+                "message": "Invalid authenticated organization ID."
             }
         )
+
+    # ==========================================================
+    # IDENTIFY CAB TYPE
+    # ==========================================================
+
+    cab_type = CAB_MAPPING.get(authenticated_id)
+
+    # ==========================================================
+    # STATE / UT VALIDATION
+    # Existing state validation remains unchanged.
+    # ==========================================================
+
+    if cab_type is None:
+
+        cab_type = "STATE_UT"
+
+        payload_states = set()
+
+        for record in records:
+
+            school_profile = record.get(
+                "school_profile",
+                {}
+            )
+
+            if isinstance(school_profile, dict):
+
+                state_id = school_profile.get(
+                    "state_id"
+                )
+
+                if state_id is not None:
+
+                    payload_states.add(
+                        str(state_id)
+                    )
+
+        # ======================================================
+        # MULTIPLE STATE VALIDATION
+        # ======================================================
+
+        if len(payload_states) != 1:
+
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "status": "failed",
+                    "message": (
+                        "Payload must contain "
+                        "exactly one state_id."
+                    ),
+                    "payload_states": sorted(payload_states)
+                }
+            )
+
+        payload_state = next(
+            iter(payload_states)
+        )
+
+        # ======================================================
+        # TOKEN STATE VALIDATION
+        # ======================================================
+
+        authenticated_state = str(
+            authenticated_id
+        )
+
+        if authenticated_state != payload_state:
+
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "status": "failed",
+                    "message": (
+                        "Authenticated state does not "
+                        "match payload state."
+                    ),
+                    "authenticated_state": (
+                        user["state_id"]
+                    ),
+                    "payload_state": payload_state
+                }
+            )
+
+    # ==========================================================
+    # CAB VALIDATION
+    # ==========================================================
+
+    else:
+
+        logger.info(
+            "CAB authenticated: organization_id=%s cab_type=%s",
+            authenticated_id,
+            cab_type
+        )
+
+        # CABs can submit schools belonging to multiple states.
+        # Therefore, the authenticated organization ID is NOT
+        # compared with the geographical payload state_id.
+        #
+        # ValidationService continues validating individual
+        # school records.
+        #
+        # Example:
+        # KVS (50) can submit schools from state_id 7, 27, 29.
+        # NVS (51) can submit schools from multiple states.
+
+    # ==========================================================
+    # INJECT AUTHENTICATED CAB TYPE
+    # ==========================================================
+
+    for record in valid_records:
+
+        school_profile = record.get(
+            "school_profile"
+        )
+
+        if not isinstance(school_profile, dict):
+
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "status": "failed",
+                    "message": (
+                        "school_profile must be a JSON object."
+                    )
+                }
+            )
+
+        # Always derive cab_type from authenticated user.
+        # Never trust a client-provided cab_type.
+
+        school_profile["cab_type"] = cab_type
 
     # ==========================================================
     # NO VALID RECORDS
