@@ -27,10 +27,10 @@ ingestion_service = IngestionService()
 # ==========================================================
 
 CAB_MAPPING = {
-    50: "KVS",
-    51: "NVS",
-    52: "CBSE",
-    53: "OTHER_AUTONOMOUS"
+    51: "KVS",
+    52: "NVS",
+    53: "CBSE",
+    54: "OTHER_AUTONOMOUS"
 }
 
 
