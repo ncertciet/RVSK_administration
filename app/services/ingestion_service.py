@@ -1,9 +1,7 @@
 
 from typing import Dict, List, Any
-
 from psycopg2 import sql
 from psycopg2.extras import execute_values
-
 from app.database.connection import get_connection, release_connection
 from app.config.table_schema import TABLES
 from app.config.settings import get_settings
@@ -96,8 +94,9 @@ class IngestionService:
         ValidationService.
 
         enforce_cab_ownership:
-            True  -> Apply CAB ownership protection.
-            False -> Preserve existing generic ingestion.
+            Retained for backward compatibility. Ownership protection
+            is always applied to master_schools_location for both
+            CAB and State/UT submissions.
 
         Returns:
             {
@@ -141,10 +140,7 @@ class IngestionService:
                     # Apply only to master school location.
                     # --------------------------------------------------
 
-                    if (
-                        enforce_cab_ownership
-                        and table_name == "master_schools_location"
-                    ):
+                    if table_name == "master_schools_location":
 
                         self._bulk_upsert_cab_master(
                             cur,
@@ -240,24 +236,18 @@ class IngestionService:
     ):
 
         """
-        CAB-specific UPSERT for master_schools_location.
+        Ownership-aware UPSERT for master_schools_location.
 
         Ownership rules:
 
-        1. New UDISE code:
-           INSERT allowed.
+        1. New UDISE code: INSERT allowed.
+        2. Existing CAB-owned UDISE: only the same CAB can UPDATE.
+        3. Existing STATE/UT-owned UDISE: only the same State/UT
+           (matching state_id) can UPDATE.
+        4. Different owner or NULL/unknown owner: REJECT.
 
-        2. Existing UDISE with same cab_type:
-           UPDATE allowed.
-
-        3. Existing UDISE with different cab_type:
-           REJECT.
-
-        4. Existing UDISE with NULL cab_type:
-           REJECT as State/UT-owned.
-
-        Ownership validation is performed directly
-        inside PostgreSQL's ON CONFLICT operation.
+        Ownership validation is performed directly inside
+        PostgreSQL's ON CONFLICT operation.
         """
 
         if not rows:
@@ -349,7 +339,12 @@ class IngestionService:
             DO UPDATE SET
                 {updates}
 
-            WHERE existing.cab_type = EXCLUDED.cab_type
+            WHERE
+                existing.cab_type = EXCLUDED.cab_type
+                AND (
+                    EXCLUDED.cab_type <> 'STATE/UT'
+                    OR existing.state_id = EXCLUDED.state_id
+                )
 
             RETURNING existing.udise_code
 
@@ -385,7 +380,7 @@ class IngestionService:
         # --------------------------------------------------
 
         owner_query = sql.SQL("""
-            SELECT cab_type
+            SELECT cab_type, state_id
 
             FROM administration.master_schools_location
 
@@ -393,11 +388,20 @@ class IngestionService:
 
         """)
 
+        valid_owners = {
+            "KVS",
+            "NVS",
+            "CBSE",
+            "OTHER_AUTONOMOUS",
+            "STATE/UT"
+        }
+
         cab_names = {
             "KVS": "KVS",
             "NVS": "NVS",
             "CBSE": "CBSE",
-            "OTHER_AUTONOMOUS": "OTHER_AUTONOMOUS"
+            "OTHER_AUTONOMOUS": "OTHER_AUTONOMOUS",
+            "STATE/UT": "State/UT"
         }
 
         # --------------------------------------------------
@@ -408,15 +412,25 @@ class IngestionService:
 
             udise_code = row.get("udise_code")
             cab_type = row.get("cab_type")
+            state_id = row.get("state_id")
 
             # --------------------------------------------------
-            # VALIDATE AUTHENTICATED CAB TYPE
+            # VALIDATE INCOMING OWNER
             # --------------------------------------------------
 
-            if not cab_type or cab_type == "STATE_UT":
+            if cab_type not in valid_owners:
 
                 raise ValueError(
-                    "Invalid CAB ownership information "
+                    "Invalid ownership information "
+                    f"for UDISE code {udise_code}. "
+                    "Expected KVS, NVS, CBSE, OTHER_AUTONOMOUS "
+                    "or STATE/UT."
+                )
+
+            if cab_type == "STATE/UT" and state_id is None:
+
+                raise ValueError(
+                    "state_id is required for State/UT ownership "
                     f"for UDISE code {udise_code}."
                 )
 
@@ -458,11 +472,17 @@ class IngestionService:
 
                 if existing_record:
 
-                    existing_cab_type = existing_record[0]
+                    existing_cab_type, existing_state_id = existing_record
 
-                    if existing_cab_type is None:
+                    if existing_cab_type == "STATE/UT":
 
-                        owner = "State/UT"
+                        owner = (
+                            f"State/UT (state_id={existing_state_id})"
+                        )
+
+                    elif existing_cab_type is None:
+
+                        owner = "Unclassified owner (cab_type is NULL)"
 
                     else:
 
@@ -471,15 +491,27 @@ class IngestionService:
                             existing_cab_type
                         )
 
+                    if (
+                        existing_cab_type == "STATE/UT"
+                        and cab_type == "STATE/UT"
+                        and existing_state_id != state_id
+                    ):
+                        owner = (
+                            f"State/UT (state_id={existing_state_id}); "
+                            f"incoming state_id={state_id}"
+                        )
+
                 else:
 
                     owner = "another organization"
 
                 logger.warning(
-                    "CAB ownership conflict: "
-                    "UDISE=%s incoming_CAB=%s existing_owner=%s",
+                    "Ownership conflict: "
+                    "UDISE=%s incoming_owner=%s incoming_state_id=%s "
+                    "existing_owner=%s",
                     udise_code,
                     cab_type,
+                    state_id,
                     owner
                 )
 
@@ -493,14 +525,15 @@ class IngestionService:
             # --------------------------------------------------
 
             logger.info(
-                "CAB master UPSERT successful: "
-                "UDISE=%s CAB=%s",
+                "Master ownership UPSERT successful: "
+                "UDISE=%s owner=%s state_id=%s",
                 udise_code,
-                cab_type
+                cab_type,
+                state_id
             )
 
         logger.info(
-            "CAB master UPSERT completed: table=%s rows=%s",
+            "Ownership-aware master UPSERT completed: table=%s rows=%s",
             table_name,
             len(rows)
         )

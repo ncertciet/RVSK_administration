@@ -52,6 +52,7 @@ def ingest_school_data(
     State / UT:
         - Exactly one state_id per request.
         - Authenticated state_id must match payload state_id.
+        - cab_type is set to STATE/UT.
 
     CAB:
         - Multiple geographical state_ids allowed.
@@ -138,6 +139,11 @@ def ingest_school_data(
     cab_type = CAB_MAPPING.get(authenticated_id)
 
     is_cab = cab_type is not None
+
+    # State/UT organizations are not present in CAB_MAPPING.
+    # Explicitly classify them instead of passing NULL.
+    if not is_cab:
+        cab_type = "STATE/UT"
 
     # ==========================================================
     # STATE / UT VALIDATION
@@ -240,8 +246,8 @@ def ingest_school_data(
             )
 
         # Never trust client-provided cab_type.
-        # CAB submissions receive the authenticated CAB type.
-        # State/UT submissions receive NULL.
+        # CAB submissions receive their authenticated CAB type.
+        # State/UT submissions receive STATE/UT.
         school_profile["cab_type"] = cab_type
 
     # ==========================================================
@@ -347,14 +353,14 @@ def ingest_school_data(
         )
 
     # ==========================================================
-    # CAB OWNERSHIP CONFLICT
+    # CAB / STATE OWNERSHIP CONFLICT
     # HTTP 409 - CONFLICT
     # ==========================================================
 
     except CABOwnershipError as ex:
 
         logger.warning(
-            "CAB ownership conflict: udise_code=%s owner=%s "
+            "Ownership conflict: udise_code=%s owner=%s "
             "authenticated_organization_id=%s cab_type=%s",
             ex.udise_code,
             ex.owner,
